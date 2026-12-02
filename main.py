@@ -4,9 +4,13 @@ ROG Ally hardware control and system management
 
 2025 Keith Baker / Pixel Addict Games
 Licensed under MIT
+
+RGB lighting powered by HueSync (honjow) - BSD-3-Clause license.
+See LICENSE and py_modules/ for third-party notices.
 """
 
 import os
+import sys
 import json
 import subprocess
 import asyncio
@@ -17,12 +21,14 @@ from pathlib import Path
 
 import decky
 
+# Make local py_modules importable (HueSync backend code)
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "py_modules"))
+
 # Hardware paths - these are specific to the ROG Ally running SteamOS
 BATTERY_PATH = "/sys/class/power_supply/BAT0"
 BACKLIGHT_PATH = "/sys/class/backlight/amdgpu_bl0"
 DMI_PATH = "/sys/class/dmi/id"
 ASUS_WMI_PATH = "/sys/devices/platform/asus-nb-wmi"
-ALLY_LED_PATH = "/sys/class/leds/ally:rgb:joystick_rings"
 FAN_CURVE_PATH = "/sys/devices/platform/asus-nb-wmi/fan_curve_enable"
 PWM_PATH = "/sys/devices/platform/asus-nb-wmi/hwmon"
 RYZENADJ_PATH = "/usr/bin/ryzenadj"
@@ -65,6 +71,9 @@ class Plugin:
     settings_path: str = None
     settings: dict = {}
     screen_off: bool = False
+    rgb_was_enabled: bool = False
+    _led_control = None
+    _custom_rgb_manager = None
     effect_thread: threading.Thread = None
     effect_running: bool = False
     
@@ -72,12 +81,16 @@ class Plugin:
         """Main entry point for the plugin"""
         self.settings_path = os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json")
         await self.load_settings()
+        self._ensure_led_control()
         decky.logger.info("Ally Center initialized")
 
     async def _unload(self):
         """Cleanup when plugin is unloaded"""
-        # Stop any running effect
-        self._stop_effect()
+        # Stop any running LED effect
+        try:
+            await self.stop_all_led_effects()
+        except Exception as e:
+            decky.logger.debug(f"Error stopping LED effects on unload: {e}")
         # Restore screen if it was off
         if self.screen_off:
             await self.set_screen_state(True)
@@ -99,6 +112,7 @@ class Plugin:
                     "rgb_color": "#FF0000",
                     "rgb_brightness": 100,
                     "rgb_effect": "static",
+                    "rgb_speed": "medium",
                     "charge_limit": 100
                 }
                 await self.save_settings()
@@ -269,21 +283,106 @@ class Plugin:
             decky.logger.error(f"Failed to set charge limit: {e}")
             return False
 
+    # ===== HueSync RGB integration =====
+    # Replaces the old janky sysfs-only RGB backend with HueSync's
+    # sysfs + HID dual-path backend (fixes wrong zone mapping on Xbox Ally X).
+
+    def _ensure_led_control(self):
+        """Lazy-initialize HueSync LedControl and CustomRgbManager."""
+        if self._led_control is not None:
+            return self._led_control
+        try:
+            from py_modules.huesync import LedControl
+            from py_modules.custom_rgb_manager import CustomRgbManager
+            self._led_control = LedControl()
+            self._custom_rgb_manager = CustomRgbManager(self._led_control)
+            decky.logger.info("HueSync LedControl initialized")
+        except Exception as e:
+            decky.logger.error(f"Failed to initialize HueSync LedControl: {e}")
+            self._led_control = None
+            self._custom_rgb_manager = None
+        return self._led_control
+
+    async def _apply_rgb_settings(self):
+        """Apply current RGB settings to hardware via HueSync backend."""
+        led_control = self._ensure_led_control()
+        if led_control is None:
+            decky.logger.warning("RGB backend unavailable")
+            return
+
+        try:
+            from py_modules.utils import Color, RGBMode
+
+            enabled = self.settings.get("rgb_enabled", True)
+            color_hex = self.settings.get("rgb_color", "#FF0000")
+            brightness = self.settings.get("rgb_brightness", 100)
+            effect = self.settings.get("rgb_effect", "static")
+            speed = self.settings.get("rgb_speed", "medium")
+
+            if not enabled or effect == "off":
+                led_control.device.stop_effects()
+                led_control.set_color(
+                    RGBMode.Disabled,
+                    Color(0, 0, 0),
+                    init=True,
+                    brightness=0,
+                )
+                decky.logger.info("RGB disabled")
+                return
+
+            color = Color.from_hex(color_hex)
+
+            mode_map = {
+                "static": RGBMode.Solid,
+                "pulse": RGBMode.Pulse,
+                "spectrum": RGBMode.Rainbow,
+                "wave": RGBMode.Rainbow,
+                "flash": RGBMode.Pulse,
+                "battery": RGBMode.Battery,
+            }
+            mode = mode_map.get(effect, RGBMode.Solid)
+
+            led_control.set_color(
+                mode,
+                color,
+                brightness=brightness,
+                speed=speed,
+                init=True,
+            )
+            decky.logger.info(f"Applied RGB: mode={mode.value} color={color_hex} brightness={brightness}% speed={speed}")
+        except Exception as e:
+            decky.logger.error(f"Failed to apply RGB settings: {e}")
+
+    async def _apply_rgb_settings_sync_wrap(self):
+        """Wrapper so async callers can invoke the blocking HueSync apply."""
+        loop = asyncio.get_event_loop()
+        await loop.run_in_executor(None, self._apply_rgb_settings)
+
     async def get_rgb_state(self) -> dict:
+        led_control = self._ensure_led_control()
+        available = led_control is not None
+        caps = {}
+        if led_control is not None:
+            try:
+                caps = led_control.get_device_capabilities()
+            except Exception as e:
+                decky.logger.debug(f"Failed to get LED capabilities: {e}")
+
         return {
             "enabled": self.settings.get("rgb_enabled", True),
             "color": self.settings.get("rgb_color", "#FF0000"),
             "brightness": self.settings.get("rgb_brightness", 100),
             "effect": self.settings.get("rgb_effect", "static"),
-            "speed": self.settings.get("rgb_speed", 50),
-            "available": os.path.exists(ALLY_LED_PATH)
+            "speed": self.settings.get("rgb_speed", "medium"),
+            "available": available,
+            "capabilities": caps,
         }
 
     async def set_rgb_color(self, color: str) -> bool:
         try:
             self.settings["rgb_color"] = color
             await self.save_settings()
-            await self._apply_rgb()
+            await self._apply_rgb_settings_sync_wrap()
             return True
         except Exception as e:
             decky.logger.error(f"Failed to set RGB color: {e}")
@@ -294,22 +393,30 @@ class Plugin:
             brightness = max(0, min(100, brightness))
             self.settings["rgb_brightness"] = brightness
             await self.save_settings()
-            await self._apply_rgb()
+            await self._apply_rgb_settings_sync_wrap()
             return True
         except Exception as e:
             decky.logger.error(f"Failed to set RGB brightness: {e}")
             return False
 
-    async def set_rgb_speed(self, speed: int) -> bool:
+    async def set_rgb_speed(self, speed: str | int) -> bool:
         try:
-            speed = max(10, min(100, speed))
+            if isinstance(speed, int):
+                # Map legacy 10-100 numeric speed to low/medium/high
+                if speed <= 33:
+                    speed = "low"
+                elif speed <= 66:
+                    speed = "medium"
+                else:
+                    speed = "high"
+            if speed not in ("low", "medium", "high"):
+                speed = "medium"
             self.settings["rgb_speed"] = speed
             await self.save_settings()
-            # Restart effect if one is running to apply new speed
             effect = self.settings.get("rgb_effect", "static")
-            if effect not in ["static", "off"]:
-                await self._apply_rgb()
-            decky.logger.info(f"Set RGB speed to {speed}%")
+            if effect not in ("static", "off"):
+                await self._apply_rgb_settings_sync_wrap()
+            decky.logger.info(f"Set RGB speed to {speed}")
             return True
         except Exception as e:
             decky.logger.error(f"Failed to set RGB speed: {e}")
@@ -320,7 +427,7 @@ class Plugin:
             self.settings["rgb_effect"] = effect
             self.settings["rgb_enabled"] = effect != "off"
             await self.save_settings()
-            await self._apply_rgb()
+            await self._apply_rgb_settings_sync_wrap()
             return True
         except Exception as e:
             decky.logger.error(f"Failed to set RGB effect: {e}")
@@ -330,12 +437,37 @@ class Plugin:
         try:
             self.settings["rgb_enabled"] = enabled
             await self.save_settings()
-            await self._apply_rgb()
+            await self._apply_rgb_settings_sync_wrap()
             # When RGB is disabled, enable MCU powersave to stop charging LED blink
             await self._set_mcu_powersave(not enabled)
             return True
         except Exception as e:
             decky.logger.error(f"Failed to toggle RGB: {e}")
+            return False
+
+    async def set_custom_rgb(self, device_type: str, custom_config: dict) -> bool:
+        """Apply a custom RGB keyframe config (HueSync software animation)."""
+        led_control = self._ensure_led_control()
+        if led_control is None:
+            decky.logger.warning("RGB backend unavailable for custom RGB")
+            return False
+        try:
+            from py_modules.custom_rgb_manager import CustomRgbManager
+            manager = CustomRgbManager(led_control)
+            return manager.apply_custom_rgb(device_type, custom_config)
+        except Exception as e:
+            decky.logger.error(f"Failed to apply custom RGB: {e}")
+            return False
+
+    async def stop_all_led_effects(self) -> bool:
+        led_control = self._ensure_led_control()
+        if led_control is None:
+            return False
+        try:
+            led_control.stop_all_effects()
+            return True
+        except Exception as e:
+            decky.logger.error(f"Failed to stop LED effects: {e}")
             return False
 
     async def _set_mcu_powersave(self, enabled: bool) -> bool:
@@ -357,242 +489,6 @@ class Plugin:
         except Exception as e:
             decky.logger.error(f"Failed to set MCU powersave: {e}")
             return False
-
-    def _stop_effect(self):
-        self.effect_running = False
-        if self.effect_thread and self.effect_thread.is_alive():
-            self.effect_thread.join(timeout=1.0)
-        self.effect_thread = None
-
-    def _set_led_color(self, r: int, g: int, b: int, brightness: int = 255):
-        try:
-            brightness_path = os.path.join(ALLY_LED_PATH, "brightness")
-            multi_intensity_path = os.path.join(ALLY_LED_PATH, "multi_intensity")
-            
-            color_int = (r << 16) | (g << 8) | b
-            
-            if os.path.exists(multi_intensity_path):
-                color_str = f"{color_int} {color_int} {color_int} {color_int}"
-                with open(multi_intensity_path, 'w') as f:
-                    f.write(color_str)
-            
-            if os.path.exists(brightness_path):
-                with open(brightness_path, 'w') as f:
-                    f.write(str(brightness))
-        except Exception as e:
-            pass  # Silently fail during animations
-
-    def _set_led_zones(self, colors: list, brightness: int = 255):
-        try:
-            brightness_path = os.path.join(ALLY_LED_PATH, "brightness")
-            multi_intensity_path = os.path.join(ALLY_LED_PATH, "multi_intensity")
-            
-            color_ints = []
-            for r, g, b in colors:
-                color_ints.append((r << 16) | (g << 8) | b)
-            
-            if os.path.exists(multi_intensity_path):
-                color_str = " ".join(str(c) for c in color_ints)
-                with open(multi_intensity_path, 'w') as f:
-                    f.write(color_str)
-            
-            if os.path.exists(brightness_path):
-                with open(brightness_path, 'w') as f:
-                    f.write(str(brightness))
-        except Exception as e:
-            pass
-
-    def _get_effect_delay(self) -> float:
-        """Calculate delay based on speed setting (10-100). Higher speed = shorter delay."""
-        speed = self.settings.get("rgb_speed", 50)
-        # Map speed 10-100 to delay 0.15-0.01 seconds (inverted)
-        return 0.15 - (speed - 10) * (0.14 / 90)
-
-    def _effect_pulse(self):
-        color = self.settings.get("rgb_color", "#FF0000").lstrip('#')
-        r = int(color[0:2], 16)
-        g = int(color[2:4], 16)
-        b = int(color[4:6], 16)
-        base_brightness = int(self.settings.get("rgb_brightness", 100) * 255 / 100)
-        
-        phase = 0.0
-        while self.effect_running:
-            delay = self._get_effect_delay()
-            # Sine wave for smooth breathing (0 to 1)
-            factor = (math.sin(phase) + 1) / 2
-            brightness = int(base_brightness * (0.1 + 0.9 * factor))
-            self._set_led_color(r, g, b, brightness)
-            phase += 0.1
-            time.sleep(delay)
-
-    def _effect_spectrum(self):
-        base_brightness = int(self.settings.get("rgb_brightness", 100) * 255 / 100)
-        
-        hue = 0
-        while self.effect_running:
-            delay = self._get_effect_delay()
-            # HSV to RGB conversion
-            h = hue / 360.0
-            i = int(h * 6)
-            f = h * 6 - i
-            q = 1 - f
-            t = f
-            
-            if i % 6 == 0: r, g, b = 1, t, 0
-            elif i % 6 == 1: r, g, b = q, 1, 0
-            elif i % 6 == 2: r, g, b = 0, 1, t
-            elif i % 6 == 3: r, g, b = 0, q, 1
-            elif i % 6 == 4: r, g, b = t, 0, 1
-            else: r, g, b = 1, 0, q
-            
-            self._set_led_color(int(r * 255), int(g * 255), int(b * 255), base_brightness)
-            hue = (hue + 2) % 360
-            time.sleep(delay)
-
-    def _effect_wave(self):
-        base_brightness = int(self.settings.get("rgb_brightness", 100) * 255 / 100)
-        
-        offset = 0
-        while self.effect_running:
-            delay = self._get_effect_delay()
-            colors = []
-            for zone in range(4):
-                hue = ((offset + zone * 90) % 360) / 360.0
-                i = int(hue * 6)
-                f = hue * 6 - i
-                q = 1 - f
-                t = f
-                
-                if i % 6 == 0: r, g, b = 1, t, 0
-                elif i % 6 == 1: r, g, b = q, 1, 0
-                elif i % 6 == 2: r, g, b = 0, 1, t
-                elif i % 6 == 3: r, g, b = 0, q, 1
-                elif i % 6 == 4: r, g, b = t, 0, 1
-                else: r, g, b = 1, 0, q
-                
-                colors.append((int(r * 255), int(g * 255), int(b * 255)))
-            
-            self._set_led_zones(colors, base_brightness)
-            offset = (offset + 3) % 360
-            time.sleep(delay)
-
-    def _effect_flash(self):
-        color = self.settings.get("rgb_color", "#FF0000").lstrip('#')
-        r = int(color[0:2], 16)
-        g = int(color[2:4], 16)
-        b = int(color[4:6], 16)
-        base_brightness = int(self.settings.get("rgb_brightness", 100) * 255 / 100)
-        
-        on = True
-        while self.effect_running:
-            # Flash uses longer delay (3x normal) since it's on/off
-            delay = self._get_effect_delay() * 3
-            if on:
-                self._set_led_color(r, g, b, base_brightness)
-            else:
-                self._set_led_color(0, 0, 0, 0)
-            on = not on
-            time.sleep(delay)
-
-    def _effect_battery(self):
-        """RGB color based on battery level - green (full) to red (empty)"""
-        base_brightness = int(self.settings.get("rgb_brightness", 100) * 255 / 100)
-        
-        while self.effect_running:
-            try:
-                # Read battery capacity
-                capacity = 50  # Default
-                capacity_path = os.path.join(BATTERY_PATH, "capacity")
-                if os.path.exists(capacity_path):
-                    with open(capacity_path, 'r') as f:
-                        capacity = int(f.read().strip())
-                
-                # Calculate color: green (100%) -> yellow (50%) -> red (0%)
-                if capacity >= 50:
-                    # Green to Yellow (100% -> 50%)
-                    ratio = (capacity - 50) / 50.0
-                    r = int(255 * (1 - ratio))
-                    g = 255
-                    b = 0
-                else:
-                    # Yellow to Red (50% -> 0%)
-                    ratio = capacity / 50.0
-                    r = 255
-                    g = int(255 * ratio)
-                    b = 0
-                
-                self._set_led_color(r, g, b, base_brightness)
-                time.sleep(5)  # Update every 5 seconds
-                
-            except Exception as e:
-                time.sleep(5)
-
-    def _start_effect(self, effect: str):
-        self._stop_effect()
-        
-        if effect == "static" or effect == "off":
-            return  # No animation needed
-        
-        effect_map = {
-            "pulse": self._effect_pulse,
-            "spectrum": self._effect_spectrum,
-            "wave": self._effect_wave,
-            "flash": self._effect_flash,
-            "battery": self._effect_battery,
-        }
-        
-        effect_func = effect_map.get(effect)
-        if effect_func:
-            self.effect_running = True
-            self.effect_thread = threading.Thread(target=effect_func, daemon=True)
-            self.effect_thread.start()
-            decky.logger.info(f"Started effect: {effect}")
-
-    async def _apply_rgb(self):
-        try:
-            if not os.path.exists(ALLY_LED_PATH):
-                decky.logger.warning("Ally LED path not found")
-                return
-            
-            brightness_path = os.path.join(ALLY_LED_PATH, "brightness")
-            
-            if not self.settings.get("rgb_enabled", True):
-                # Turn off RGB
-                self._stop_effect()
-                if os.path.exists(brightness_path):
-                    with open(brightness_path, 'w') as f:
-                        f.write("0")
-                decky.logger.info("RGB disabled")
-                return
-            
-            effect = self.settings.get("rgb_effect", "static")
-            
-            if effect == "off":
-                self._stop_effect()
-                if os.path.exists(brightness_path):
-                    with open(brightness_path, 'w') as f:
-                        f.write("0")
-                return
-            
-            if effect == "static":
-                # Static color - no animation
-                self._stop_effect()
-                color = self.settings.get("rgb_color", "#FF0000").lstrip('#')
-                brightness = self.settings.get("rgb_brightness", 100)
-                
-                r = int(color[0:2], 16)
-                g = int(color[2:4], 16)
-                b = int(color[4:6], 16)
-                hw_brightness = int(brightness * 255 / 100)
-                
-                self._set_led_color(r, g, b, hw_brightness)
-                decky.logger.info(f"Set static RGB: #{color} @ {brightness}%")
-            else:
-                # Start animated effect
-                self._start_effect(effect)
-                    
-        except Exception as e:
-            decky.logger.error(f"Failed to apply RGB settings: {e}")
 
     def _command_exists(self, cmd: str) -> bool:
         return subprocess.run(
@@ -724,6 +620,10 @@ class Plugin:
                 saved_profile = self.settings.get("saved_profile", "performance")
                 await self.set_performance_profile(saved_profile)
                 
+                # Restore RGB if it was on before Download Mode
+                if self.rgb_was_enabled:
+                    await self.set_rgb_enabled(True)
+                
                 # Disable MCU powersave when exiting download mode (restore normal LED behavior)
                 await self._set_mcu_powersave(False)
                 
@@ -737,6 +637,14 @@ class Plugin:
                 self.settings["saved_profile"] = self.settings.get("current_profile", "performance")
                 await self.save_settings()
                 decky.logger.info(f"Saved brightness: {current}, profile: {self.settings['saved_profile']}")
+                
+                # Remember RGB state and turn it off during download mode
+                try:
+                    rgb_state = await self.get_rgb_state()
+                    self.rgb_was_enabled = rgb_state.get("enabled", False)
+                except Exception:
+                    self.rgb_was_enabled = False
+                await self.set_rgb_enabled(False)
                 
                 # Set brightness to minimum
                 with open(brightness_file, 'w') as f:

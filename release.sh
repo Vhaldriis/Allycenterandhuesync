@@ -51,7 +51,7 @@ rm -f allycenter-v*.zip
 ZIP_NAME="allycenter-v${VERSION}.zip"
 echo ""
 echo -e "${YELLOW}Creating release zip: ${ZIP_NAME}${NC}"
-zip -r "$ZIP_NAME" dist main.py plugin.json package.json LICENSE README.md defaults icons -x "*.DS_Store"
+zip -r "$ZIP_NAME" dist main.py plugin.json package.json LICENSE README.md defaults icons py_modules -x "*.DS_Store" -x "__pycache__/*" -x "*.pyc"
 echo -e "${GREEN}✓ Release zip created${NC}"
 
 # Show zip contents
